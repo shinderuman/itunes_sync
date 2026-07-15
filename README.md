@@ -1,142 +1,140 @@
-# iTunes Library Restoration Tool
+# itunes-sync
 
-iTunes Matchでダウンロード不能になった楽曲をローカルバックアップから復旧し、破損したプレイリストを自動で再構築するコマンドラインツールです。
+macOSのMusic / iTunes Matchでダウンロード不能になった曲を監査し、手元の音源またはダウンロード中の一時ファイルから安全に復旧するためのツールです。曲、音源、プレイリストをPersistent IDとハッシュで追跡します。
 
-## 特徴
+今回の実機復旧は完了しています。結果は [RECOVERY_REPORT.md](RECOVERY_REPORT.md)、処理の全体像は [RECOVERY_FLOW.md](RECOVERY_FLOW.md) を参照してください。
 
-- 数万曲規模のライブラリに対応した高速な2段階比較方式
-- ファイルパスとメタデータの両方を使用した正確な楽曲マッチング
-- 復旧用プレイリストファイルの自動生成
-- 詳細な処理レポートの出力
+## 安全原則
 
-## 必要要件
+- `audit`を含む既定動作は読み取り専用またはドライランです。
+- 削除はPersistent IDで対象を限定し、shared track・クラウド状態・ローカル場所・プレイリスト所属を直前確認します。
+- 復元元とMusic上の実ファイルをSHA-256、AAC音声パケット、ffmpeg全編デコードで検証します。
+- プレイリストは全Persistent ID順序を保存し、影プレイリストの全順序一致後だけ正式名へ昇格します。
+- 同じ曲名、同じアルバム、通常版、Remastered版、別アレンジを名前だけで統合しません。
+- 既存ファイルを上書きせず、各曲の完了結果をJSONへ記録します。
 
+## 必要なもの
+
+- macOS Music
 - Go 1.19以降
-- 対応音楽ファイル形式: MP3, M4A (AAC/ALAC), FLAC
-- 対応プレイリスト形式: .m3u8 (#EXTINFタグを含む)
+- Node.js（ダウンロード一時ファイルの救出時のみ）
+- `ffmpeg` / `ffprobe`
 
-## インストール
+この環境では、古い`GOROOT`の影響を避けて次の形で実行します。
 
-```bash
-# リポジトリをクローン
-git clone <repository-url>
-cd itunes-restoration
-
-# 依存関係をインストール
-go mod download
-
-# ビルド
-go build -o itunes-restoration
+```sh
+env -u GOROOT \
+  GOCACHE=/private/tmp/itunes-sync-go-cache \
+  GOMODCACHE=/Users/shinderumanm/gopath/pkg/mod \
+  go test ./...
 ```
 
-## 使用方法
+## 主なコマンド
 
-### 基本的な実行方法
+### 全ライブラリ監査
 
-```bash
-go run main.go \
-  --itunes-path="/Volumes/2TB HDD/Music/Music/" \
-  --backup-path="/Users/yourname/Desktop/backup_music/" \
-  --playlist-path="/Users/yourname/Desktop/playlists/" \
-  --output-path="/Users/yourname/Desktop/restoration_output/"
+```sh
+go run . audit \
+  --media-root '/Volumes/2TB HDD/Music/Music' \
+  --backup-root "$HOME/Downloads/Music" \
+  --output runs/audit-YYYYMMDD
 ```
 
-### Dry Runモード
+`report.html`、`summary.json`、`audit.json`、`issues.csv`、Music XML、クラウド状態を出力します。Music XMLが直後のダウンロードやファイル移動を反映しない場合に備え、file trackの現在場所もMusicから直接取得します。
 
-ファイルを実際に書き込まずに、何が行われるかを確認できます。
+### 復旧計画
 
-```bash
-go run main.go --dry-run
+```sh
+go run . recovery-plan \
+  --audit runs/audit-YYYYMMDD/audit.json \
+  --output runs/recovery-plan-YYYYMMDD
 ```
 
-### Dry Runモードの詳細な挙動
+ローカル音源から復旧可能、クラウド取得試験、手元音源なし、手動確認へ分類します。同一ファイルを複数曲へ割り当てません。
 
-`--dry-run` フラグを指定した場合、プログラムは以下の動作をします：
+### ダウンロード不能uploaded曲の救出
 
-1.  **読み込みのみ実行**: コピー元のファイル（バックアップ、iTunesライブラリ）の読み込みとスキャンは通常通り実行されます。
-2.  **書き込みのスキップ**: 以下のファイルシステムへの変更操作はすべてスキップされます。
-    - 復旧用プレイリストフォルダの作成 (`restored_playlists/`)
-    - 復旧用プレイリストファイル (`.m3u8`) の書き込み
-    - レポートファイル (`restoration_report.txt`) の書き込み
-3.  **シミュレーション結果の出力**: 本来書き込まれるはずだった内容や統計情報が、標準出力（コンソール）に表示されます。
-    - 作成される予定のプレイリストファイル名と、それに含まれる曲数。
-    - スキャン結果の統計（iTunesファイル数、バックアップファイル数、欠損数）。
+Musicがエラー確定時に削除する一時ファイルを、開いたファイル記述子から最大サイズまで保持してコピーします。
 
-安全に動作確認を行うため、初回実行時は必ず Dry Run モードで実行することを推奨します。
-
-### コマンドライン引数
-
-| 引数 | 説明 | 例 |
-|------|------|-----|
-| `--itunes-path` | iTunesが音楽ファイルを保存しているフォルダの絶対パス | `/Volumes/2TB HDD/Music/Music/` |
-| `--backup-path` | バックアップ楽曲ファイルが格納されているルートフォルダの絶対パス | `/Users/yourname/Desktop/backup_music/` |
-| `--playlist-path` | 復旧したい .m3u8 プレイリストファイルが格納されているフォルダの絶対パス | `/Users/yourname/Desktop/playlists/` |
-| `--output-path` | 生成物を出力するフォルダの絶対パス | `/Users/yourname/Desktop/restoration_output/` |
-| `--dry-run` | Dry Runモード（ファイルを書き込まずに実行内容を表示） | （フラグのみ） |
-
-## 処理フロー
-
-### フェーズ1: ライブラリ情報のスキャンと構築
-- iTunesライブラリを再帰的にスキャン
-- ファイルパスとメタデータのマップを構築
-
-### フェーズ2: バックアップのスキャンと差分楽曲の特定
-- バックアップフォルダを再帰的にスキャン
-- ファイルパス比較による欠損候補の抽出
-- メタデータ比較による完全欠損楽曲の特定
-
-### フェーズ3: プレイリストの分析と復旧用ファイルの生成
-- .m3u8 ファイルの #EXTINF 行をパース
-- バックアップから該当楽曲を検索
-- 復旧可能な楽曲のプレイリストを生成
-
-### フェーズ4: 最終レポートの生成
-- 処理結果の詳細レポートを出力
-
-## 出力ファイル
-
-処理完了後、`output-path` で指定したフォルダに以下のファイルが生成されます：
-
-```
-restoration_output/
-├── restored_playlists/
-│   ├── Playlist1_Restored.m3u8
-│   ├── Playlist2_Restored.m3u8
-│   └── ...
-└── restoration_report.txt
+```sh
+node scripts/salvage_uploaded_downloads.mjs --execute --limit 1
+node scripts/salvage_uploaded_downloads.mjs --execute
 ```
 
-### restored_playlists/
-復元用のプレイリストファイルが格納されます。元のプレイリスト名に `_Restored` が付与されます。
+詳細は [SALVAGE_UPLOADED_DOWNLOADS.md](SALVAGE_UPLOADED_DOWNLOADS.md) を参照してください。
 
-### restoration_report.txt
-処理の詳細レポートが記載されます：
-- 処理日時と処理時間
-- スキャンした楽曲数
-- 特定された欠損楽曲数
-- 生成したプレイリスト情報
+### 削除前スナップショット
+
+```sh
+go run . snapshot-target-batch \
+  --plan runs/recovery-plan/recovery-plan.json \
+  --output runs/snapshots
+```
+
+対象、復元元SHA-256、全編デコード、通常プレイリストの全所属・位置・全順序を保存します。
+
+### 検証付き一括削除
+
+```sh
+# ドライラン
+go run . delete-snapshotted-batch \
+  --snapshot-manifest runs/snapshots/manifest.json \
+  --output runs/delete-batch
+
+# 承認済み計画を実行
+go run . delete-snapshotted-batch \
+  --snapshot-manifest runs/snapshots/manifest.json \
+  --output runs/delete-batch \
+  --execute
+```
+
+各曲の直前・直後に旧IDとプレイリスト順序を検証します。途中停止後は`--resume`で完了済み先頭部分を再照合して続行できます。
+
+### ローカル音源の一括再登録
+
+```sh
+go run . stage-restore-batch \
+  --audit runs/preflight/audit.json \
+  --snapshot-manifest runs/snapshots/manifest.json \
+  --output runs/stage-batch \
+  --staging-playlist 'itunes_sync 復元確認' \
+  --execute
+```
+
+旧IDが0件であることを確認し、ローカル音源をMusicへ追加します。実ファイルのハッシュと全編デコードを曲ごとに記録します。
+
+### プレイリスト全順序復元
+
+```sh
+go run . restore-playlist-batch \
+  --snapshot-manifest runs/snapshots/manifest.json \
+  --stage-batch-result runs/stage-batch/stage-batch-result.json \
+  --output runs/playlist-batch \
+  --label YYYYMMDD \
+  --allow-cloud-pending \
+  --execute
+```
+
+`--allow-cloud-pending`でも許可するのは検証済みローカルfile trackの`unknown`/空状態だけです。旧ID0件、音声パケット一致、保存場所、全順序一致は省略しません。
+
+## 検証レベル
+
+1. ファイル存在、通常ファイル、SHA-256
+2. ffmpeg全編デコード
+3. エンコード済み音声パケットSHA-256
+4. Musicのfile track、Persistent ID、現在場所、メタデータ
+5. プレイリストの曲数、重複回数、全ID順序
+6. 正式プレイリスト内の復元曲をミュート再生し、現在曲IDと再生位置の進行を確認
 
 ## テスト
 
-```bash
-# すべてのテストを実行
-go test -v
-
-# カバレッジを確認
-go test -cover
+```sh
+env -u GOROOT \
+  GOCACHE=/private/tmp/itunes-sync-go-cache \
+  GOMODCACHE=/Users/shinderumanm/gopath/pkg/mod \
+  go test ./...
 ```
-
-## 実装上の考慮点
-
-- パス操作には `path/filepath` パッケージを使用してOS間の互換性を確保
-- メタデータの読み込みには `github.com/dhowden/tag` を使用
-- エラーハンドリングは明示的に行い、処理を中断せずレポートに記録
-- 大文字小文字を区別しない文字列比較を実装
 
 ## ライセンス
 
-MIT License
-
-## 依存ライブラリ
-
-- [github.com/dhowden/tag](https://github.com/dhowden/tag) - 音楽ファイルのメタデータ読み込み
+[0BSD](LICENSE)。無保証で、作者の責任を明示的に制限しています。
